@@ -1,0 +1,85 @@
+name: Synthetic demo browser checks
+on:
+  pull_request:
+    paths:
+      - 'portfolio-demo/**'
+      - '.github/workflows/synthetic-demo.yml'
+permissions:
+  contents: read
+jobs:
+  browser:
+    # Playwright 1.51 supports Ubuntu 24.04, not the newer 26.04 runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install playwright==1.51.0
+      - run: python -m playwright install --with-deps chromium
+      - name: Verify isolated static demo
+        run: |
+          python - <<'PY'
+          from functools import partial
+          from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+          from threading import Thread
+          from playwright.sync_api import sync_playwright
+
+          server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory="portfolio-demo"))
+          Thread(target=server.serve_forever, daemon=True).start()
+          url = f"http://127.0.0.1:{server.server_port}/"
+          try:
+              with sync_playwright() as p:
+                  browser = p.chromium.launch()
+                  for width in (320, 1280):
+                      context = browser.new_context(viewport={"width": width, "height": 800})
+                      requests = []
+                      context.on("request", lambda request: requests.append(request.url))
+                      context.route("**/*", lambda route: route.continue_() if route.request.url == url else route.abort())
+                      page = context.new_page()
+                      page.goto(url)
+                      assert page.get_by_text("Fictional examples only.", exact=False).is_visible()
+                      assert page.locator("input, textarea, form, script, iframe").count() == 0
+                      assert page.locator("details").count() == 3
+                      for summary in page.locator("summary").all():
+                          summary.focus()
+                          summary.press("Enter")
+                          assert summary.evaluate("(el) => el.parentElement.open")
+                          assert summary.locator("..").locator("p").is_visible()
+                      assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                      assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
+                      assert context.cookies() == []
+                      # Remove the test harness interception so it cannot mask a missing CSP.
+                      context.unroute("**/*")
+                      violation = page.evaluate("""async () => {
+                          const event = new Promise(resolve => {
+                              document.addEventListener('securitypolicyviolation', e => {
+                                  resolve({directive: e.effectiveDirective, blocked: e.blockedURI,
+                                           disposition: e.disposition});
+                              }, {once: true});
+                          });
+                          let rejected = false;
+                          try { await fetch('/unexpected'); }
+                          catch { rejected = true; }
+                          const detail = await Promise.race([
+                              event, new Promise(resolve => setTimeout(() => resolve(null), 2000))
+                          ]);
+                          return {rejected, detail};
+                      }""")
+                      assert violation["rejected"], violation
+                      assert violation["detail"] == {
+                          "directive": "connect-src",
+                          "blocked": url + "unexpected",
+                          "disposition": "enforce"
+                      }, violation
+                      assert all(request == url for request in requests), requests
+                      page.reload()
+                      assert page.locator("details[open]").count() == 0
+                      assert all(request == url for request in requests), requests
+                      context.close()
+                  browser.close()
+          finally:
+              server.shutdown()
+              server.server_close()
+          PY
